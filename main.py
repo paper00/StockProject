@@ -7,10 +7,18 @@ import akshare as ak
 import pandas as pd
 import mplfinance as mpf
 import matplotlib.pyplot as plt
+from lunardate import LunarDate
 
 
 # 设置 AKShare 全局请求超时
 ak.set_timeout((20, 120))
+
+
+def get_spring_festival_date(year: int) -> date:
+    """
+    获取指定公历年份春节（农历正月初一）的公历日期。
+    """
+    return LunarDate(year, 1, 1).to_solar_date()
 
 
 def shift_months(d: date, months: int) -> date:
@@ -163,16 +171,17 @@ def draw_kline(
     print(f"[完成] {output_file}")
 
 
-def default_mode():
+
+def main():
 
     parser = argparse.ArgumentParser(
-        description="生成近10年指定日期前后一个月的股票日K线图"
+        description="生成近10年指定日期或春节前后一个月的股票日K线图"
     )
 
     parser.add_argument(
         "--date",
         required=True,
-        help="指定日期，格式 MM-DD；"
+        help="指定日期，格式 MM-DD；00-00 表示春节"
     )
 
     parser.add_argument(
@@ -183,20 +192,8 @@ def default_mode():
 
     args = parser.parse_args()
 
-    # 解析输入日期
-    try:
-        month, day = map(int, args.date.split("-"))
-
-        if not 1 <= month <= 12:
-            raise ValueError("月份必须在1~12之间")
-
-        if not 1 <= day <= calendar.monthrange(2024, month)[1]:
-            raise ValueError("日期不合法")
-
-    except ValueError as e:
-        raise ValueError("日期格式错误，请使用 MM-DD，例如 06-15") from e
-
     stock_code = args.code.strip()
+    date_str = args.date.strip()
 
     if not stock_code.isdigit() or len(stock_code) != 6:
         raise ValueError("股票代码必须是6位数字")
@@ -205,18 +202,64 @@ def default_mode():
     current_year = date.today().year
     years = list(range(current_year - 9, current_year + 1))
 
-    # 计算整个数据获取区间
-    first_target = get_target_date(years[0], month, day)
-    last_target = get_target_date(years[-1], month, day)
+    # 判断是否为春节模式
+    is_spring_festival = (date_str == "00-00")
+
+    if is_spring_festival:
+        print("当前模式：春节模式")
+
+        # 逐年计算春节的公历日期
+        target_dates = {}
+
+        for year in years:
+            spring_date = get_spring_festival_date(year)
+            target_dates[year] = spring_date
+
+            print(f"{year}年春节：{spring_date}")
+
+        output_suffix = "spring_festival"
+
+    else:
+        # 普通指定日期模式
+        try:
+            month, day = map(int, date_str.split("-"))
+
+            if not 1 <= month <= 12:
+                raise ValueError("月份必须在1~12之间")
+
+            if not 1 <= day <= calendar.monthrange(2024, month)[1]:
+                raise ValueError("日期不合法")
+
+        except ValueError as e:
+            raise ValueError(
+                "日期格式错误，请使用 MM-DD，例如 06-15，"
+                "或者使用 00-00 表示春节"
+            ) from e
+
+        print(f"当前模式：指定日期模式，日期 {date_str}")
+
+        target_dates = {
+            year: get_target_date(year, month, day)
+            for year in years
+        }
+
+        output_suffix = date_str.replace("-", "")
+
+    # 计算整个10年的数据获取范围
+    first_target = target_dates[years[0]]
+    last_target = target_dates[years[-1]]
 
     start_date = shift_months(first_target, -1)
+
     end_date = min(
         shift_months(last_target, 1),
         date.today()
     )
 
+    print(f"\n数据获取范围：{start_date} ~ {end_date}")
+
     # 创建输出目录
-    output_dir = f"output/{stock_code}_{args.date.replace('-', '')}"
+    output_dir = f"output/{stock_code}_{output_suffix}"
     os.makedirs(output_dir, exist_ok=True)
 
     # 一次性获取10年的历史行情
@@ -229,7 +272,12 @@ def default_mode():
     # 每年生成一张K线图
     for year in years:
 
-        target_date = get_target_date(year, month, day)
+        target_date = target_dates[year]
+
+        print(
+            f"\n正在生成 {year} 年K线图，"
+            f"中心日期：{target_date}"
+        )
 
         draw_kline(
             stock_data,
@@ -244,6 +292,6 @@ def default_mode():
     print(f"图片保存目录：{output_dir}")
     print("================================")
 
-# Press the green button in the gutter to run the script.
-if __name__ == '__main__':
-    default_mode()
+
+if __name__ == "__main__":
+    main()
