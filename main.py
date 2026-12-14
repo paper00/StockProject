@@ -1,0 +1,249 @@
+import argparse
+import calendar
+import os
+from datetime import date, datetime, timedelta
+
+import akshare as ak
+import pandas as pd
+import mplfinance as mpf
+import matplotlib.pyplot as plt
+
+
+# 设置 AKShare 全局请求超时
+ak.set_timeout((20, 120))
+
+
+def shift_months(d: date, months: int) -> date:
+    """
+    日期向前或向后移动指定月份。
+    如果目标月份不存在对应日期，则取该月最后一天。
+    """
+    total_month = d.year * 12 + d.month - 1 + months
+    year, month_index = divmod(total_month, 12)
+    month = month_index + 1
+
+    day = min(d.day, calendar.monthrange(year, month)[1])
+
+    return date(year, month, day)
+
+
+def get_target_date(year: int, month: int, day: int) -> date:
+    """
+    根据年份生成目标日期。
+    例如 2月29日遇到非闰年时，使用2月28日。
+    """
+    actual_day = min(day, calendar.monthrange(year, month)[1])
+    return date(year, month, actual_day)
+
+
+def fetch_stock_data(
+    stock_code: str,
+    start_date: date,
+    end_date: date
+) -> pd.DataFrame:
+    """
+    获取指定股票的历史日线数据。
+    使用前复权数据。
+    """
+
+    print(f"正在获取股票 {stock_code} 的历史行情...")
+
+    df = ak.stock_zh_a_hist_em(
+        symbol=stock_code,
+        period="daily",
+        start_date=start_date.strftime("%Y%m%d"),
+        end_date=end_date.strftime("%Y%m%d"),
+        adjust="qfq"
+    )
+
+    if df is None or df.empty:
+        raise ValueError("没有获取到股票历史行情数据，请检查股票代码或数据源。")
+
+    # 转换日期格式
+    df["日期"] = pd.to_datetime(df["日期"])
+
+    # 转换为 mplfinance 所需的英文列名
+    df = df.rename(columns={
+        "日期": "Date",
+        "开盘": "Open",
+        "收盘": "Close",
+        "最高": "High",
+        "最低": "Low",
+        "成交量": "Volume"
+    })
+
+    # 确保数值类型正确
+    columns = ["Open", "High", "Low", "Close", "Volume"]
+    for col in columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=columns)
+
+    df = df.set_index("Date")
+    df = df.sort_index()
+
+    return df
+
+
+def draw_kline(
+    stock_data: pd.DataFrame,
+    stock_code: str,
+    year: int,
+    target_date: date,
+    output_dir: str
+):
+    """
+    绘制指定年份的日K线图。
+    """
+
+    # 计算目标日期前后一个月
+    start_date = shift_months(target_date, -1)
+    end_date = shift_months(target_date, 1)
+
+    # 当前日期不能超过今天
+    end_date = min(end_date, date.today())
+
+    # 筛选当前年份对应的行情
+    df = stock_data.loc[
+        (stock_data.index >= pd.Timestamp(start_date)) &
+        (stock_data.index <= pd.Timestamp(end_date))
+    ].copy()
+
+    output_file = os.path.join(
+        output_dir,
+        f"{stock_code}_{year}.png"
+    )
+
+    if df.empty:
+        # 没有行情数据时也生成一张提示图片
+        fig, ax = plt.subplots(figsize=(12, 5))
+        ax.text(
+            0.5, 0.5,
+            f"No trading data: {year}",
+            ha="center",
+            va="center",
+            fontsize=18
+        )
+        ax.set_axis_off()
+        fig.savefig(output_file, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+
+        print(f"[警告] {year} 年没有交易数据")
+        return
+
+    # 绘制K线图，并在下方显示成交量
+    mpf.plot(
+        df,
+        type="candle",
+        style="yahoo",
+        volume=True,
+        figsize=(14, 8),
+        title=(
+            f"{stock_code} | {year} "
+            f"| {start_date} ~ {end_date}"
+        ),
+        ylabel="Price",
+        ylabel_lower="Volume",
+        datetime_format="%m-%d",
+        xrotation=30,
+        vlines={
+            "vlines": [pd.Timestamp(target_date)],
+            "colors": "blue",
+            "linestyle": "--",
+            "linewidths": 1.2
+        },
+        savefig=dict(
+            fname=output_file,
+            dpi=150,
+            bbox_inches="tight"
+        ),
+        closefig=True
+    )
+
+    print(f"[完成] {output_file}")
+
+
+def default_mode():
+
+    parser = argparse.ArgumentParser(
+        description="生成近10年指定日期前后一个月的股票日K线图"
+    )
+
+    parser.add_argument(
+        "--date",
+        required=True,
+        help="指定日期，格式 MM-DD；"
+    )
+
+    parser.add_argument(
+        "--code",
+        required=True,
+        help="股票代码，例如 000001"
+    )
+
+    args = parser.parse_args()
+
+    # 解析输入日期
+    try:
+        month, day = map(int, args.date.split("-"))
+
+        if not 1 <= month <= 12:
+            raise ValueError("月份必须在1~12之间")
+
+        if not 1 <= day <= calendar.monthrange(2024, month)[1]:
+            raise ValueError("日期不合法")
+
+    except ValueError as e:
+        raise ValueError("日期格式错误，请使用 MM-DD，例如 06-15") from e
+
+    stock_code = args.code.strip()
+
+    if not stock_code.isdigit() or len(stock_code) != 6:
+        raise ValueError("股票代码必须是6位数字")
+
+    # 最近10个自然年度，包含当前年份
+    current_year = date.today().year
+    years = list(range(current_year - 9, current_year + 1))
+
+    # 计算整个数据获取区间
+    first_target = get_target_date(years[0], month, day)
+    last_target = get_target_date(years[-1], month, day)
+
+    start_date = shift_months(first_target, -1)
+    end_date = min(
+        shift_months(last_target, 1),
+        date.today()
+    )
+
+    # 创建输出目录
+    output_dir = f"output/{stock_code}_{args.date.replace('-', '')}"
+    os.makedirs(output_dir, exist_ok=True)
+
+    # 一次性获取10年的历史行情
+    stock_data = fetch_stock_data(
+        stock_code,
+        start_date,
+        end_date
+    )
+
+    # 每年生成一张K线图
+    for year in years:
+
+        target_date = get_target_date(year, month, day)
+
+        draw_kline(
+            stock_data,
+            stock_code,
+            year,
+            target_date,
+            output_dir
+        )
+
+    print("\n================================")
+    print("10年K线图生成完毕！")
+    print(f"图片保存目录：{output_dir}")
+    print("================================")
+
+# Press the green button in the gutter to run the script.
+if __name__ == '__main__':
+    default_mode()
