@@ -162,9 +162,9 @@ def draw_kline(
     绘制指定年份的日K线图。
     """
 
-    # 计算目标日期前后一个月
-    start_date = shift_months(target_date, -1)
-    end_date = shift_months(target_date, 1)
+    # 计算目标日期前后两个月
+    start_date = shift_months(target_date, -2)
+    end_date = shift_months(target_date, 2)
 
     # 当前日期不能超过今天
     end_date = min(end_date, date.today())
@@ -233,7 +233,7 @@ def draw_kline(
 def main():
 
     parser = argparse.ArgumentParser(
-        description="生成近10年指定日期或春节前后一个月的股票日K线图"
+        description="生成近10年指定日期或春节前后两个月的股票日K线图"
     )
 
     parser.add_argument(
