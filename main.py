@@ -8,6 +8,7 @@ import pandas as pd
 import mplfinance as mpf
 import matplotlib.pyplot as plt
 from lunardate import LunarDate
+import baostock as bs
 
 
 # 设置 AKShare 全局请求超时
@@ -44,17 +45,12 @@ def get_target_date(year: int, month: int, day: int) -> date:
     return date(year, month, actual_day)
 
 
-def fetch_stock_data(
+def fetch_akshare_data(
     stock_code: str,
     start_date: date,
     end_date: date
 ) -> pd.DataFrame:
-    """
-    获取指定股票的历史日线数据。
-    使用前复权数据。
-    """
-
-    print(f"正在获取股票 {stock_code} 的历史行情...")
+    print(f"[akshare] 正在获取股票 {stock_code} 的历史行情...")
 
     df = ak.stock_zh_a_hist_em(
         symbol=stock_code,
@@ -67,30 +63,92 @@ def fetch_stock_data(
     if df is None or df.empty:
         raise ValueError("没有获取到股票历史行情数据，请检查股票代码或数据源。")
 
-    # 转换日期格式
     df["日期"] = pd.to_datetime(df["日期"])
-
-    # 转换为 mplfinance 所需的英文列名
     df = df.rename(columns={
-        "日期": "Date",
-        "开盘": "Open",
-        "收盘": "Close",
-        "最高": "High",
-        "最低": "Low",
-        "成交量": "Volume"
+        "日期": "Date", "开盘": "Open", "收盘": "Close",
+        "最高": "High", "最低": "Low", "成交量": "Volume"
     })
 
-    # 确保数值类型正确
     columns = ["Open", "High", "Low", "Close", "Volume"]
     for col in columns:
         df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=columns)
+    df = df.set_index("Date").sort_index()
+    return df
 
+
+def fetch_baostock_data(
+    stock_code: str,
+    start_date: date,
+    end_date: date
+) -> pd.DataFrame:
+    if bs is None:
+        raise ImportError("未安装 baostock，请先 pip install baostock")
+
+    print(f"[baostock] 正在获取股票 {stock_code} 的历史行情...")
+
+    # baostock 需要交易所前缀
+    if stock_code.startswith(("6", "9")):
+        bs_code = f"sh.{stock_code}"
+    else:
+        bs_code = f"sz.{stock_code}"
+
+    lg = bs.login()
+    if lg.error_code != "0":
+        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
+
+    try:
+        rs = bs.query_history_k_data_plus(
+            bs_code,
+            "date,open,high,low,close,volume",
+            start_date=start_date.strftime("%Y-%m-%d"),
+            end_date=end_date.strftime("%Y-%m-%d"),
+            frequency="d",
+            adjustflag="2"   # 2=前复权，对齐 akshare 的 qfq
+        )
+        if rs.error_code != "0":
+            raise RuntimeError(f"baostock 查询失败: {rs.error_msg}")
+
+        rows = []
+        while rs.next():
+            rows.append(rs.get_row_data())
+        df = pd.DataFrame(rows, columns=rs.fields)
+    finally:
+        bs.logout()
+
+    if df.empty:
+        raise ValueError("没有获取到股票历史行情数据，请检查股票代码或数据源。")
+
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.rename(columns={
+        "date": "Date", "open": "Open", "high": "High",
+        "low": "Low", "close": "Close", "volume": "Volume"
+    })
+
+    columns = ["Open", "High", "Low", "Close", "Volume"]
+    for col in columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=columns)
 
-    df = df.set_index("Date")
-    df = df.sort_index()
+    # 注意：akshare 成交量单位是“手”，baostock 是“股”，除以100对齐
+    df["Volume"] = df["Volume"] / 100
 
+    df = df.set_index("Date").sort_index()
     return df
+
+
+def fetch_stock_data(
+    stock_code: str,
+    start_date: date,
+    end_date: date,
+    mode: str = "akshare"
+) -> pd.DataFrame:
+    if mode == "akshare":
+        return fetch_akshare_data(stock_code, start_date, end_date)
+    elif mode == "baostock":
+        return fetch_baostock_data(stock_code, start_date, end_date)
+    else:
+        raise ValueError(f"不支持的数据源: {mode}")
 
 
 def draw_kline(
@@ -190,10 +248,18 @@ def main():
         help="股票代码，例如 000001"
     )
 
+    parser.add_argument(
+        "--mode",
+        choices=["akshare", "baostock"],
+        default="akshare",
+        help="数据源，默认 akshare"
+    )
+
     args = parser.parse_args()
 
     stock_code = args.code.strip()
     date_str = args.date.strip()
+    mode = args.mode
 
     if not stock_code.isdigit() or len(stock_code) != 6:
         raise ValueError("股票代码必须是6位数字")
@@ -259,14 +325,15 @@ def main():
     print(f"\n数据获取范围：{start_date} ~ {end_date}")
 
     # 创建输出目录
-    output_dir = f"output/{stock_code}_{output_suffix}"
+    output_dir = f"output/{stock_code}_{output_suffix}_{mode}"
     os.makedirs(output_dir, exist_ok=True)
 
     # 一次性获取10年的历史行情
     stock_data = fetch_stock_data(
         stock_code,
         start_date,
-        end_date
+        end_date,
+        mode=mode
     )
 
     # 每年生成一张K线图
