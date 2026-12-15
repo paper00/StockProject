@@ -12,6 +12,7 @@ from lunardate import LunarDate
 import baostock as bs
 from pandas import DataFrame
 from matplotlib import font_manager
+from matplotlib.backends.backend_pdf import PdfPages
 
 
 # 设置 Matplotlib 中文字体
@@ -219,10 +220,10 @@ def draw_kline(
     stock_name: str,
     year: int,
     target_date: date,
-    output_dir: str
+    pdf_pages: PdfPages
 ):
     """
-    绘制指定年份的日K线图。
+    绘制指定年份的日K线图，并写入PDF。
     """
 
     # 计算目标日期前后两个月
@@ -232,20 +233,16 @@ def draw_kline(
     # 当前日期不能超过今天
     end_date = min(end_date, date.today())
 
-    # 筛选当前年份对应的行情
+    # 筛选行情数据
     df = stock_data.loc[
         (stock_data.index >= pd.Timestamp(start_date)) &
         (stock_data.index <= pd.Timestamp(end_date))
     ].copy()
 
-    output_file = os.path.join(
-        output_dir,
-        f"{stock_code}_{year}.png"
-    )
-
     if df.empty:
-        # 没有行情数据时也生成一张提示图片
-        fig, ax = plt.subplots(figsize=(12, 5))
+        # 没有行情数据时，也生成一页提示
+        fig, ax = plt.subplots(figsize=(14, 8))
+
         ax.text(
             0.5, 0.5,
             f"No trading data: {year}",
@@ -253,8 +250,10 @@ def draw_kline(
             va="center",
             fontsize=18
         )
+
         ax.set_axis_off()
-        fig.savefig(output_file, dpi=150, bbox_inches="tight")
+
+        pdf_pages.savefig(fig, bbox_inches="tight")
         plt.close(fig)
 
         print(f"[警告] {year} 年没有交易数据")
@@ -268,8 +267,8 @@ def draw_kline(
         }
     )
 
-    # 绘制K线图，并在下方显示成交量
-    mpf.plot(
+    # 绘制K线图
+    fig, axlist = mpf.plot(
         df,
         type="candle",
         style=style,
@@ -289,15 +288,16 @@ def draw_kline(
             "linestyle": "--",
             "linewidths": 1.2
         },
-        savefig=dict(
-            fname=output_file,
-            dpi=150,
-            bbox_inches="tight"
-        ),
-        closefig=True
+        returnfig=True
     )
 
-    print(f"[完成] {output_file}")
+    # 将当前年份的图写入PDF
+    pdf_pages.savefig(fig, bbox_inches="tight")
+
+    # 关闭当前图，释放内存
+    plt.close(fig)
+
+    print(f"[完成] 已将 {year} 年K线图写入PDF")
 
 
 
@@ -386,18 +386,22 @@ def main():
     first_target = target_dates[years[0]]
     last_target = target_dates[years[-1]]
 
-    start_date = shift_months(first_target, -1)
+    start_date = shift_months(first_target, -2)
 
     end_date = min(
-        shift_months(last_target, 1),
+        shift_months(last_target, 2),
         date.today()
     )
 
     print(f"\n数据获取范围：{start_date} ~ {end_date}")
 
     # 创建输出目录
-    output_dir = f"output/{stock_code}_{output_suffix}_{mode}"
+    output_dir = "output"
     os.makedirs(output_dir, exist_ok=True)
+
+    # PDF 文件名沿用原来的目录名称
+    pdf_name = f"{stock_code}_{output_suffix}_{mode}.pdf"
+    pdf_path = os.path.join(output_dir, pdf_name)
 
     # 一次性获取10年的历史行情
     stock_data, stock_name = fetch_stock_data(
@@ -407,28 +411,30 @@ def main():
         mode=mode
     )
 
-    # 每年生成一张K线图
-    for year in years:
+    # 将10年的K线图写入同一个PDF
+    with PdfPages(pdf_path) as pdf_pages:
 
-        target_date = target_dates[year]
+        for year in years:
 
-        print(
-            f"\n正在生成 {year} 年K线图，"
-            f"中心日期：{target_date}"
-        )
+            target_date = target_dates[year]
 
-        draw_kline(
-            stock_data,
-            stock_code,
-            stock_name,
-            year,
-            target_date,
-            output_dir
-        )
+            print(
+                f"\n正在生成 {year} 年K线图，"
+                f"中心日期：{target_date}"
+            )
+
+            draw_kline(
+                stock_data,
+                stock_code,
+                stock_name,
+                year,
+                target_date,
+                pdf_pages
+            )
 
     print("\n================================")
-    print("10年K线图生成完毕！")
-    print(f"图片保存目录：{output_dir}")
+    print("10年K线图PDF生成完毕！")
+    print(f"PDF文件路径：{pdf_path}")
     print("================================")
 
 
