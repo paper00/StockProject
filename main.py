@@ -2,6 +2,7 @@ import argparse
 import calendar
 import os
 from datetime import date, datetime, timedelta
+from typing import Hashable, Any
 
 import akshare as ak
 import pandas as pd
@@ -9,7 +10,23 @@ import mplfinance as mpf
 import matplotlib.pyplot as plt
 from lunardate import LunarDate
 import baostock as bs
+from pandas import DataFrame
+from matplotlib import font_manager
 
+
+# 设置 Matplotlib 中文字体
+font_path = "/System/Library/Fonts/Hiragino Sans GB.ttc"
+
+if os.path.exists(font_path):
+    font_manager.fontManager.addfont(font_path)
+    font_name = font_manager.FontProperties(fname=font_path).get_name()
+
+    plt.rcParams["font.family"] = font_name
+    plt.rcParams["axes.unicode_minus"] = False
+
+    print(f"Matplotlib 使用字体：{font_name}")
+else:
+    raise FileNotFoundError(f"找不到中文字体：{font_path}")
 
 # 设置 AKShare 全局请求超时
 ak.set_timeout((20, 120))
@@ -74,14 +91,35 @@ def fetch_akshare_data(
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=columns)
     df = df.set_index("Date").sort_index()
-    return df
+
+    # 获取股票名称
+    stock_name = stock_code
+
+    try:
+        stock_info = ak.stock_info_a_code_name()
+
+        name_row = stock_info.loc[
+            stock_info["code"] == stock_code,
+            "name"
+        ]
+
+        if not name_row.empty:
+            stock_name = str(name_row.iloc[0])
+
+    except Exception as e:
+        print(f"[akshare] 获取股票名称失败：{e}")
+
+    print(f"[akshare] 股票名称：{stock_name}")
+
+    return df, stock_name
+
 
 
 def fetch_baostock_data(
     stock_code: str,
     start_date: date,
     end_date: date
-) -> pd.DataFrame:
+) -> tuple[DataFrame, str | Any]:
     if bs is None:
         raise ImportError("未安装 baostock，请先 pip install baostock")
 
@@ -97,14 +135,18 @@ def fetch_baostock_data(
     if lg.error_code != "0":
         raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
 
+    # 默认使用股票代码作为名称，查询失败时兜底
+    stock_name = stock_code
+
     try:
+        # 1. 获取股票历史行情
         rs = bs.query_history_k_data_plus(
             bs_code,
             "date,open,high,low,close,volume",
             start_date=start_date.strftime("%Y-%m-%d"),
             end_date=end_date.strftime("%Y-%m-%d"),
             frequency="d",
-            adjustflag="2"   # 2=前复权，对齐 akshare 的 qfq
+            adjustflag="2"
         )
         if rs.error_code != "0":
             raise RuntimeError(f"baostock 查询失败: {rs.error_msg}")
@@ -112,8 +154,20 @@ def fetch_baostock_data(
         rows = []
         while rs.next():
             rows.append(rs.get_row_data())
+
         df = pd.DataFrame(rows, columns=rs.fields)
+
+        # 2. 获取股票名称（注意：必须在 logout 之前）
+        rs_info = bs.query_stock_basic(code=bs_code)
+
+        if rs_info.error_code == "0" and rs_info.next():
+            stock_info = rs_info.get_row_data()
+            stock_name = stock_info[1]
+
+        print(f"[baostock] 股票名称：{stock_name}")
+
     finally:
+        # 3. 所有查询完成后再退出登录
         bs.logout()
 
     if df.empty:
@@ -128,25 +182,33 @@ def fetch_baostock_data(
     columns = ["Open", "High", "Low", "Close", "Volume"]
     for col in columns:
         df[col] = pd.to_numeric(df[col], errors="coerce")
+
     df = df.dropna(subset=columns)
 
     # 注意：akshare 成交量单位是“手”，baostock 是“股”，除以100对齐
     df["Volume"] = df["Volume"] / 100
 
     df = df.set_index("Date").sort_index()
-    return df
+
+    return df, stock_name
 
 
 def fetch_stock_data(
     stock_code: str,
     start_date: date,
     end_date: date,
-    mode: str = "akshare"
-) -> pd.DataFrame:
+    mode: str = "baostock"
+) -> tuple[Hashable, Hashable] | tuple[DataFrame, str | Any]:
     if mode == "akshare":
-        return fetch_akshare_data(stock_code, start_date, end_date)
+        df, stock_name = fetch_akshare_data(
+            stock_code, start_date, end_date
+        )
+        return df, stock_name
     elif mode == "baostock":
-        return fetch_baostock_data(stock_code, start_date, end_date)
+        df, stock_name = fetch_baostock_data(
+            stock_code, start_date, end_date
+        )
+        return df, stock_name
     else:
         raise ValueError(f"不支持的数据源: {mode}")
 
@@ -154,6 +216,7 @@ def fetch_stock_data(
 def draw_kline(
     stock_data: pd.DataFrame,
     stock_code: str,
+    stock_name: str,
     year: int,
     target_date: date,
     output_dir: str
@@ -197,15 +260,23 @@ def draw_kline(
         print(f"[警告] {year} 年没有交易数据")
         return
 
+    style = mpf.make_mpf_style(
+        base_mpf_style="yahoo",
+        rc={
+            "font.family": font_name,
+            "axes.unicode_minus": False
+        }
+    )
+
     # 绘制K线图，并在下方显示成交量
     mpf.plot(
         df,
         type="candle",
-        style="yahoo",
+        style=style,
         volume=True,
         figsize=(14, 8),
         title=(
-            f"{stock_code} | {year} "
+            f"{stock_name} ({stock_code}) | {year} "
             f"| {start_date} ~ {end_date}"
         ),
         ylabel="Price",
@@ -251,8 +322,8 @@ def main():
     parser.add_argument(
         "--mode",
         choices=["akshare", "baostock"],
-        default="akshare",
-        help="数据源，默认 akshare"
+        default="baostock",
+        help="数据源，默认 baostock"
     )
 
     args = parser.parse_args()
@@ -329,7 +400,7 @@ def main():
     os.makedirs(output_dir, exist_ok=True)
 
     # 一次性获取10年的历史行情
-    stock_data = fetch_stock_data(
+    stock_data, stock_name = fetch_stock_data(
         stock_code,
         start_date,
         end_date,
@@ -349,6 +420,7 @@ def main():
         draw_kline(
             stock_data,
             stock_code,
+            stock_name,
             year,
             target_date,
             output_dir
