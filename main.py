@@ -63,131 +63,246 @@ def get_target_date(year: int, month: int, day: int) -> date:
     return date(year, month, actual_day)
 
 
+def normalize_security_code(code: str) -> tuple[str, str]:
+    """
+    统一证券代码格式。
+    返回：交易所.六位代码、六位数字代码
+    """
+
+    code = code.strip().lower()
+
+    if "." in code:
+        market, numeric_code = code.split(".", 1)
+
+        if market not in ("sh", "sz"):
+            raise ValueError("交易所前缀只能是 sh 或 sz")
+
+        if not numeric_code.isdigit() or len(numeric_code) != 6:
+            raise ValueError("证券代码必须是6位数字")
+
+        return f"{market}.{numeric_code}", numeric_code
+
+    if not code.isdigit() or len(code) != 6:
+        raise ValueError("证券代码必须是6位数字，或使用 sh.000001 格式")
+
+    # 未指定交易所时，按普通A股代码规则推断
+    if code.startswith(("6", "9")):
+        return f"sh.{code}", code
+
+    return f"sz.{code}", code
+
+
+def get_security_info(bs_code: str) -> tuple[str, str]:
+    """
+    通过 BaoStock 查询证券名称和类型。
+    返回：证券名称、证券类型
+    """
+
+    lg = bs.login()
+
+    if lg.error_code != "0":
+        raise RuntimeError(f"BaoStock 登录失败：{lg.error_msg}")
+
+    try:
+        rs = bs.query_stock_basic(code=bs_code)
+
+        if rs.error_code != "0":
+            raise RuntimeError(f"查询证券信息失败：{rs.error_msg}")
+
+        if not rs.next():
+            raise ValueError(f"找不到证券信息：{bs_code}")
+
+        info = rs.get_row_data()
+
+        name_index = rs.fields.index("code_name")
+        type_index = rs.fields.index("type")
+
+        stock_name = info[name_index]
+        security_type = info[type_index]
+
+        return stock_name, security_type
+
+    finally:
+        bs.logout()
+
+
 def fetch_akshare_data(
     stock_code: str,
     start_date: date,
     end_date: date
-) -> pd.DataFrame:
-    print(f"[akshare] 正在获取股票 {stock_code} 的历史行情...")
+) -> tuple[DataFrame, str]:
 
-    df = ak.stock_zh_a_hist_em(
-        symbol=stock_code,
-        period="daily",
-        start_date=start_date.strftime("%Y%m%d"),
-        end_date=end_date.strftime("%Y%m%d"),
-        adjust="qfq"
+    bs_code, numeric_code = normalize_security_code(stock_code)
+    market, _ = bs_code.split(".", 1)
+
+    # 判断是否为指数
+    # 上证指数代码：000xxx
+    # 深证指数代码：399xxx
+    is_index = (
+        (market == "sh" and numeric_code.startswith("000"))
+        or
+        (market == "sz" and numeric_code.startswith("399"))
     )
 
+    if is_index:
+        print(f"[akshare] 正在获取指数 {bs_code} 的历史行情...")
+
+        df = ak.index_zh_a_hist(
+            symbol=numeric_code,
+            period="daily",
+            start_date=start_date.strftime("%Y%m%d"),
+            end_date=end_date.strftime("%Y%m%d")
+        )
+
+        stock_name = numeric_code
+
+        print("[akshare] 证券类型：指数")
+
+    else:
+        print(f"[akshare] 正在获取股票 {numeric_code} 的历史行情...")
+
+        df = ak.stock_zh_a_hist_em(
+            symbol=numeric_code,
+            period="daily",
+            start_date=start_date.strftime("%Y%m%d"),
+            end_date=end_date.strftime("%Y%m%d"),
+            adjust="qfq"
+        )
+
+        # 获取股票名称
+        stock_name = numeric_code
+
+        try:
+            stock_info = ak.stock_info_a_code_name()
+
+            name_row = stock_info.loc[
+                stock_info["code"] == numeric_code,
+                "name"
+            ]
+
+            if not name_row.empty:
+                stock_name = str(name_row.iloc[0])
+
+        except Exception as e:
+            print(f"[akshare] 获取股票名称失败：{e}")
+
+        print("[akshare] 证券类型：股票")
+
     if df is None or df.empty:
-        raise ValueError("没有获取到股票历史行情数据，请检查股票代码或数据源。")
+        raise ValueError(
+            "没有获取到历史行情数据，请检查证券代码或数据源。"
+        )
 
     df["日期"] = pd.to_datetime(df["日期"])
+
     df = df.rename(columns={
-        "日期": "Date", "开盘": "Open", "收盘": "Close",
-        "最高": "High", "最低": "Low", "成交量": "Volume"
+        "日期": "Date",
+        "开盘": "Open",
+        "收盘": "Close",
+        "最高": "High",
+        "最低": "Low",
+        "成交量": "Volume"
     })
 
     columns = ["Open", "High", "Low", "Close", "Volume"]
+
     for col in columns:
         df[col] = pd.to_numeric(df[col], errors="coerce")
+
     df = df.dropna(subset=columns)
+
     df = df.set_index("Date").sort_index()
 
-    # 获取股票名称
-    stock_name = stock_code
-
-    try:
-        stock_info = ak.stock_info_a_code_name()
-
-        name_row = stock_info.loc[
-            stock_info["code"] == stock_code,
-            "name"
-        ]
-
-        if not name_row.empty:
-            stock_name = str(name_row.iloc[0])
-
-    except Exception as e:
-        print(f"[akshare] 获取股票名称失败：{e}")
-
-    print(f"[akshare] 股票名称：{stock_name}")
+    print(f"[akshare] 证券名称：{stock_name}")
 
     return df, stock_name
-
 
 
 def fetch_baostock_data(
     stock_code: str,
     start_date: date,
     end_date: date
-) -> tuple[DataFrame, str | Any]:
-    if bs is None:
-        raise ImportError("未安装 baostock，请先 pip install baostock")
+) -> tuple[DataFrame, str]:
 
-    print(f"[baostock] 正在获取股票 {stock_code} 的历史行情...")
+    bs_code, _ = normalize_security_code(stock_code)
 
-    # baostock 需要交易所前缀
-    if stock_code.startswith(("6", "9")):
-        bs_code = f"sh.{stock_code}"
-    else:
-        bs_code = f"sz.{stock_code}"
+    print(f"[baostock] 正在获取证券 {bs_code} 的历史行情...")
 
     lg = bs.login()
+
     if lg.error_code != "0":
         raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
 
-    # 默认使用股票代码作为名称，查询失败时兜底
-    stock_name = stock_code
-
     try:
-        # 1. 获取股票历史行情
+        # 1. 自动获取证券名称和类型
+        rs_info = bs.query_stock_basic(code=bs_code)
+
+        if rs_info.error_code != "0":
+            raise RuntimeError(f"查询证券信息失败: {rs_info.error_msg}")
+
+        if not rs_info.next():
+            raise ValueError(f"找不到证券信息：{bs_code}")
+
+        stock_info = rs_info.get_row_data()
+
+        name_index = rs_info.fields.index("code_name")
+        type_index = rs_info.fields.index("type")
+
+        stock_name = stock_info[name_index]
+        security_type = stock_info[type_index]
+
+        is_index = security_type == "2"
+
+        print(f"[baostock] 证券名称：{stock_name}")
+        print(f"[baostock] 证券类型：{'指数' if is_index else '股票/其他'}")
+
+        # 2. 获取历史行情
         rs = bs.query_history_k_data_plus(
             bs_code,
             "date,open,high,low,close,volume",
             start_date=start_date.strftime("%Y-%m-%d"),
             end_date=end_date.strftime("%Y-%m-%d"),
             frequency="d",
-            adjustflag="2"
+            adjustflag="3" if is_index else "2"
         )
+
         if rs.error_code != "0":
             raise RuntimeError(f"baostock 查询失败: {rs.error_msg}")
 
         rows = []
+
         while rs.next():
             rows.append(rs.get_row_data())
 
         df = pd.DataFrame(rows, columns=rs.fields)
 
-        # 2. 获取股票名称（注意：必须在 logout 之前）
-        rs_info = bs.query_stock_basic(code=bs_code)
-
-        if rs_info.error_code == "0" and rs_info.next():
-            stock_info = rs_info.get_row_data()
-            stock_name = stock_info[1]
-
-        print(f"[baostock] 股票名称：{stock_name}")
-
     finally:
-        # 3. 所有查询完成后再退出登录
         bs.logout()
 
     if df.empty:
-        raise ValueError("没有获取到股票历史行情数据，请检查股票代码或数据源。")
+        raise ValueError("没有获取到历史行情数据，请检查证券代码或数据源。")
 
     df["date"] = pd.to_datetime(df["date"])
+
     df = df.rename(columns={
-        "date": "Date", "open": "Open", "high": "High",
-        "low": "Low", "close": "Close", "volume": "Volume"
+        "date": "Date",
+        "open": "Open",
+        "high": "High",
+        "low": "Low",
+        "close": "Close",
+        "volume": "Volume"
     })
 
     columns = ["Open", "High", "Low", "Close", "Volume"]
+
     for col in columns:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
     df = df.dropna(subset=columns)
 
-    # 注意：akshare 成交量单位是“手”，baostock 是“股”，除以100对齐
-    df["Volume"] = df["Volume"] / 100
+    # 股票成交量由股转换为手
+    if not is_index:
+        df["Volume"] = df["Volume"] / 100
 
     df = df.set_index("Date").sort_index()
 
@@ -332,8 +447,10 @@ def main():
     date_str = args.date.strip()
     mode = args.mode
 
-    if not stock_code.isdigit() or len(stock_code) != 6:
-        raise ValueError("股票代码必须是6位数字")
+    # 检查并规范证券代码
+    bs_code, numeric_code = normalize_security_code(stock_code)
+    print(f"输入证券代码：{stock_code}")
+    print(f"标准证券代码：{bs_code}")
 
     # 最近10个自然年度，包含当前年份
     current_year = date.today().year
